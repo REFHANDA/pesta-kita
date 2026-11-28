@@ -13,6 +13,7 @@ use App\Models\Event;
 use App\Models\Invoice;
 use App\Models\InvoiceItem;
 use App\Models\OrderItem;
+use App\Models\OrderObjection;
 use App\Models\Setting;
 use App\Models\User;
 use App\Models\VenueRoom;
@@ -104,6 +105,95 @@ class InvoiceIssuer
     }
 
     /**
+     * Ringkasan "mengapa tagihan belum terbit" untuk ditampilkan kepada Klien.
+     *
+     * Aturannya sama dengan canIssueForEvent(): hasil 'siap_terbit' hanya muncul
+     * bila canIssueForEvent() juga true (dijaga oleh test paritas). Method ini
+     * hanya membaca data dan tidak mengubah apa pun.
+     *
+     * state:
+     * - menunggu_review      : masih ada pesanan yang menunggu keputusan Admin.
+     * - tidak_ada_disetujui  : semua pesanan ditolak/dialihkan, belum ada yang bisa ditagih.
+     * - masa_keberatan       : pesanan disetujui, tetapi masa keberatan penyedia belum selesai.
+     * - ditinjau_ulang       : masa keberatan selesai, namun masih ada keberatan terbuka.
+     * - siap_terbit          : syarat terpenuhi; tagihan terbit pada pemeriksaan terjadwal berikutnya.
+     *
+     * @return array{state: string, review_count: int, rejected_count: int, objection_count: int, until: ?Carbon, window_hours: int, payment_hours: int}|null
+     *         null bila acara tidak berstatus diajukan atau sudah punya tagihan aktif.
+     */
+    public function invoiceWaitState(Event $event): ?array
+    {
+        if ($event->status !== EventStatus::Diajukan) {
+            return null;
+        }
+
+        $hasActiveInvoice = Invoice::query()
+            ->where('event_id', $event->id)
+            ->whereIn('status', [
+                InvoiceStatus::BelumDibayar,
+                InvoiceStatus::MenungguValidasi,
+                InvoiceStatus::Lunas,
+            ])
+            ->exists();
+
+        if ($hasActiveInvoice) {
+            return null;
+        }
+
+        $windowHours = (int) Setting::get('objection_window_hours', 24);
+        $paymentHours = (int) Setting::get('payment_deadline_hours', 48);
+        $items = $event->orderItems()->get();
+
+        $reviewCount = $items->filter(fn (OrderItem $i) => $i->status === OrderItemStatus::MenungguReview)->count();
+        $rejectedCount = $items->filter(fn (OrderItem $i) => in_array($i->status, [OrderItemStatus::Ditolak, OrderItemStatus::Dialihkan], true))->count();
+        $approved = $items->filter(fn (OrderItem $i) => $i->status === OrderItemStatus::Disetujui);
+
+        $base = [
+            'review_count' => $reviewCount,
+            'rejected_count' => $rejectedCount,
+            'objection_count' => 0,
+            'until' => null,
+            'window_hours' => $windowHours,
+            'payment_hours' => $paymentHours,
+        ];
+
+        if ($reviewCount > 0) {
+            return ['state' => 'menunggu_review'] + $base;
+        }
+
+        if ($approved->isEmpty()) {
+            return ['state' => 'tidak_ada_disetujui'] + $base;
+        }
+
+        $now = now();
+        $latest = null;
+        foreach ($approved as $item) {
+            $deadline = $item->objection_deadline
+                ?? ($item->approved_at ? Carbon::parse($item->approved_at)->addHours($windowHours) : null);
+
+            if ($deadline && ($latest === null || $deadline->gt($latest))) {
+                $latest = $deadline;
+            }
+        }
+
+        $base['until'] = $latest;
+        $base['objection_count'] = OrderObjection::query()
+            ->whereIn('order_item_id', $approved->pluck('id'))
+            ->whereIn('status', [OrderObjectionStatus::Diajukan, OrderObjectionStatus::Ditinjau])
+            ->count();
+
+        if ($latest && $now->lt($latest)) {
+            return ['state' => 'masa_keberatan'] + $base;
+        }
+
+        if ($base['objection_count'] > 0) {
+            return ['state' => 'ditinjau_ulang'] + $base;
+        }
+
+        return ['state' => 'siap_terbit'] + $base;
+    }
+
+    /**
      * Terbitkan tagihan baru untuk acara yang memenuhi syarat.
      * Seluruh operasi dibungkus DB::transaction dengan lockForUpdate.
      */
@@ -138,6 +228,121 @@ class InvoiceIssuer
                     'from_status' => null,
                     'to_status' => InvoiceStatus::BelumDibayar->value,
                     'reason' => "Penerbitan tagihan {$invoice->invoice_number} otomatis setelah masa keberatan selesai.",
+                    'ip' => request()?->ip(),
+                ]);
+
+                $lockedEvent->client?->notify(new InvoiceIssuedNotification($invoice));
+
+                return $invoice;
+            });
+        }, 50);
+    }
+
+    /**
+     * Alasan acara belum bisa ditagih lebih awal oleh Admin; null bila boleh.
+     *
+     * Aturannya sama dengan canIssueForEvent() KECUALI satu hal: masa keberatan
+     * yang masih berjalan tidak menghalangi. Pesanan yang masih menunggu review,
+     * keberatan penyedia yang masih terbuka, dan tagihan aktif tetap menghalangi.
+     */
+    public function earlyIssueBlocker(Event $event): ?string
+    {
+        if ($event->status !== EventStatus::Diajukan) {
+            return 'Hanya acara berstatus Diajukan yang dapat ditagih.';
+        }
+
+        if ($event->orderItems()->where('status', OrderItemStatus::MenungguReview)->exists()) {
+            return 'Masih ada pesanan yang menunggu keputusan Admin. Putuskan dulu semua pesanan.';
+        }
+
+        $approved = $event->orderItems()->where('status', OrderItemStatus::Disetujui)->get();
+
+        if ($approved->isEmpty()) {
+            return 'Belum ada pesanan berstatus disetujui yang dapat ditagih.';
+        }
+
+        $hasOpenObjection = OrderObjection::query()
+            ->whereIn('order_item_id', $approved->pluck('id'))
+            ->whereIn('status', [OrderObjectionStatus::Diajukan, OrderObjectionStatus::Ditinjau])
+            ->exists();
+
+        if ($hasOpenObjection) {
+            return 'Ada keberatan penyedia yang belum diputuskan. Selesaikan keberatan itu terlebih dahulu.';
+        }
+
+        $hasActiveInvoice = Invoice::query()
+            ->where('event_id', $event->id)
+            ->whereIn('status', [
+                InvoiceStatus::BelumDibayar,
+                InvoiceStatus::MenungguValidasi,
+                InvoiceStatus::Lunas,
+            ])
+            ->exists();
+
+        if ($hasActiveInvoice) {
+            return 'Acara ini sudah memiliki tagihan aktif.';
+        }
+
+        return null;
+    }
+
+    /**
+     * Admin menerbitkan tagihan sekarang tanpa menunggu masa keberatan selesai.
+     *
+     * Masa keberatan seluruh pesanan disetujui ditutup saat ini juga (objection_deadline
+     * dimajukan ke sekarang) sehingga penyedia tidak bisa mengajukan keberatan lagi
+     * setelah tagihan terbit. Alasan wajib dan dicatat di audit log.
+     *
+     * @throws RuntimeException kode 422 bila syarat tidak terpenuhi.
+     */
+    public function issueEarly(Event $event, User $admin, string $reason): Invoice
+    {
+        if ($blocker = $this->earlyIssueBlocker($event)) {
+            throw new RuntimeException($blocker, 422);
+        }
+
+        return retry(3, function () use ($event, $admin, $reason) {
+            return DB::transaction(function () use ($event, $admin, $reason) {
+                /** @var Event $lockedEvent */
+                $lockedEvent = Event::query()->where('id', $event->id)->lockForUpdate()->firstOrFail();
+
+                if ($blocker = $this->earlyIssueBlocker($lockedEvent)) {
+                    throw new RuntimeException($blocker, 422);
+                }
+
+                $approvedItems = $lockedEvent->orderItems()
+                    ->where('status', OrderItemStatus::Disetujui)
+                    ->lockForUpdate()
+                    ->get();
+
+                $now = now();
+                $windowHours = (int) Setting::get('objection_window_hours', 24);
+                $closedCount = 0;
+
+                foreach ($approvedItems as $item) {
+                    $deadline = $item->objection_deadline
+                        ?? ($item->approved_at ? Carbon::parse($item->approved_at)->addHours($windowHours) : null);
+
+                    if ($deadline && $now->lt($deadline)) {
+                        $item->update(['objection_deadline' => $now]);
+                        $closedCount++;
+                    }
+                }
+
+                $invoice = $this->createInvoiceWithItems($lockedEvent, $approvedItems, 1);
+
+                $lockedEvent->update([
+                    'status' => EventStatus::MenungguPembayaran,
+                ]);
+
+                AuditLog::create([
+                    'actor_id' => $admin->id,
+                    'action' => 'invoice_issued_early',
+                    'subject_type' => $invoice->getMorphClass(),
+                    'subject_id' => $invoice->id,
+                    'from_status' => null,
+                    'to_status' => InvoiceStatus::BelumDibayar->value,
+                    'reason' => "Admin menerbitkan tagihan {$invoice->invoice_number} lebih awal ({$closedCount} masa keberatan ditutup). Alasan: {$reason}",
                     'ip' => request()?->ip(),
                 ]);
 

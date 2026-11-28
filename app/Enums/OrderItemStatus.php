@@ -18,4 +18,35 @@ enum OrderItemStatus: string
     case Ditolak = 'ditolak';
     case Dialihkan = 'dialihkan';
     case Dibatalkan = 'dibatalkan';
+
+    /**
+     * Label bahasa Indonesia untuk tampilan (bukan nilai mentah database).
+     */
+    public function label(): string
+    {
+        return match ($this) {
+            self::Draft => 'Draft',
+            self::MenungguReview => 'Menunggu review',
+            self::Disetujui => 'Disetujui',
+            self::Terkonfirmasi => 'Terkonfirmasi',
+            self::Selesai => 'Selesai',
+            self::Ditolak => 'Ditolak',
+            self::Dialihkan => 'Dialihkan',
+            self::Dibatalkan => 'Dibatalkan',
+        };
+    }
+
+    /**
+     * Kelas badge sesuai kamus status: hijau = berhasil/final, kuning = menunggu,
+     * merah = ditolak, abu = tidak aktif.
+     */
+    public function badgeClass(): string
+    {
+        return match ($this) {
+            self::Disetujui, self::Terkonfirmasi, self::Selesai => 'b-ok',
+            self::MenungguReview, self::Dialihkan => 'b-warn',
+            self::Ditolak => 'b-bad',
+            self::Draft, self::Dibatalkan => 'b-mute',
+        };
+    }
 }

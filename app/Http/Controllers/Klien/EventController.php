@@ -11,12 +11,14 @@ use App\Http\Requests\Klien\StoreCancellationRequest;
 use App\Models\CatalogItem;
 use App\Models\Event;
 use App\Models\OrderItem;
+use App\Models\Setting;
 use App\Models\VenueRoom;
 use App\Services\AvailabilityService;
 use App\Services\CancellationService;
 use App\Services\ClientCostEstimator;
 use App\Services\EvaluationService;
 use App\Services\EventCancellationService;
+use App\Services\InvoiceIssuer;
 use App\Services\PackageRecommender;
 use App\Services\RundownService;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -305,6 +307,7 @@ class EventController extends Controller
         EvaluationService $evaluations,
         PackageRecommender $recommender,
         ClientCostEstimator $costs,
+        InvoiceIssuer $invoices,
     ): View {
         abort_unless($event->client_id === $request->user()->id, 404);
 
@@ -316,6 +319,10 @@ class EventController extends Controller
             'event' => $event,
             // Tahap G1: kartu Estimasi Biaya (komisi + kebersihan, atau grand_total tagihan).
             'costSummary' => $costs->forEvent($event),
+            // Penjelasan "mengapa tagihan belum terbit" (null bila tidak relevan).
+            'invoiceWait' => $invoices->invoiceWaitState($event),
+            'objectionWindowHours' => (int) Setting::get('objection_window_hours', 24),
+            'paymentDeadlineHours' => (int) Setting::get('payment_deadline_hours', 48),
             'cancellation' => $event->cancellations()->with('refundProof')->latest('id')->first(),
             'cancellationPreview' => $cancellations->preview($event),
             // Tahap C2: rundown di dalam detail acara.

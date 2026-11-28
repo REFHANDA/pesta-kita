@@ -28,8 +28,11 @@ class EventCompletionService
 {
     /**
      * Alasan acara belum bisa ditandai selesai; null bila boleh.
+     *
+     * $ignoreEventDate = true hanya melewati syarat "tanggal acara sudah terlewati"
+     * (dipakai penandaan selesai lebih awal oleh Admin). Syarat lain tetap berlaku.
      */
-    public function blocker(Event $event, ?DateTimeInterface $today = null): ?string
+    public function blocker(Event $event, ?DateTimeInterface $today = null, bool $ignoreEventDate = false): ?string
     {
         if ($event->status === EventStatus::Selesai) {
             return 'Acara ini sudah ditandai selesai.';
@@ -42,7 +45,7 @@ class EventCompletionService
         $today = CarbonImmutable::instance($today ?? now())->setTimezone(RefundCalculator::TIMEZONE)->startOfDay();
         $eventDate = CarbonImmutable::parse($event->event_date->toDateString(), RefundCalculator::TIMEZONE);
 
-        if ($today->lessThanOrEqualTo($eventDate)) {
+        if (! $ignoreEventDate && $today->lessThanOrEqualTo($eventDate)) {
             return 'Acara baru dapat ditandai selesai setelah tanggal acara ('.$eventDate->translatedFormat('d M Y').') terlewati.';
         }
 
@@ -59,15 +62,17 @@ class EventCompletionService
     }
 
     /**
+     * @param  string|null  $earlyReason  bila diisi, tanggal acara tidak perlu terlewati dan
+     *                                    alasan ini dicatat di audit log (event_completed_early).
      * @throws RuntimeException kode 409 bila sudah selesai, 422 bila syarat tidak terpenuhi.
      */
-    public function complete(Event $event, User $admin, ?string $ip = null): Event
+    public function complete(Event $event, User $admin, ?string $ip = null, ?string $earlyReason = null): Event
     {
-        return DB::transaction(function () use ($event, $admin, $ip): Event {
+        return DB::transaction(function () use ($event, $admin, $ip, $earlyReason): Event {
             /** @var Event $locked */
             $locked = Event::query()->whereKey($event->id)->lockForUpdate()->firstOrFail();
 
-            if ($blocker = $this->blocker($locked)) {
+            if ($blocker = $this->blocker($locked, null, $earlyReason !== null)) {
                 throw new RuntimeException($blocker, $locked->status === EventStatus::Selesai ? 409 : 422);
             }
 
@@ -103,12 +108,14 @@ class EventCompletionService
 
             AuditLog::create([
                 'actor_id' => $admin->id,
-                'action' => 'event_completed',
+                'action' => $earlyReason !== null ? 'event_completed_early' : 'event_completed',
                 'subject_type' => $locked->getMorphClass(),
                 'subject_id' => $locked->id,
                 'from_status' => EventStatus::Terkonfirmasi->value,
                 'to_status' => EventStatus::Selesai->value,
-                'reason' => 'Acara ditandai selesai; '.$items->count().' pencairan hak pesanan dibuat.',
+                'reason' => $earlyReason !== null
+                    ? 'Acara ditandai selesai lebih awal (tanggal acara belum terlewati); '.$items->count().' pencairan hak pesanan dibuat. Alasan: '.$earlyReason
+                    : 'Acara ditandai selesai; '.$items->count().' pencairan hak pesanan dibuat.',
                 'ip' => $ip,
             ]);
 

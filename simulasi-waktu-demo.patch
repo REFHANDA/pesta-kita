@@ -1,0 +1,538 @@
+diff --git a/app/Http/Controllers/Admin/EventController.php b/app/Http/Controllers/Admin/EventController.php
+index e2b82bb..213d962 100644
+--- a/app/Http/Controllers/Admin/EventController.php
++++ b/app/Http/Controllers/Admin/EventController.php
+@@ -6,6 +6,7 @@ use App\Enums\EventStatus;
+ use App\Http\Controllers\Controller;
+ use App\Models\Event;
+ use App\Services\EvaluationService;
++use App\Services\DemoTimeSimulator;
+ use App\Services\EventCompletionService;
+ use App\Services\InvoiceIssuer;
+ use App\Services\RundownService;
+@@ -50,7 +51,7 @@ class EventController extends Controller
+         ]);
+     }
+ 
+-    public function show(Event $event, EventCompletionService $completion, RundownService $rundown, EvaluationService $evaluations, InvoiceIssuer $issuer): View
++    public function show(Event $event, EventCompletionService $completion, RundownService $rundown, EvaluationService $evaluations, InvoiceIssuer $issuer, DemoTimeSimulator $demo): View
+     {
+         abort_if($event->status === EventStatus::Draft, 404);
+ 
+@@ -58,6 +59,10 @@ class EventController extends Controller
+ 
+         return view('admin.acara-detail', [
+             'event' => $event->load(['client', 'orderItems.subject', 'orderItems.provider', 'invoices']),
++            // Kartu "Simulasi waktu" (khusus demo): hanya dihitung bila mode demo aktif.
++            'demoTools' => $demoTools = (bool) config('demo.waktu_tools'),
++            'demoInvoice' => $demoTools ? $demo->expirableInvoice($event) : null,
++            'demoSla' => $demoTools ? $demo->pendingSlaCounts($event) : ['orders' => 0, 'payments' => 0],
+             // Tombol "Terbitkan tagihan": hanya relevan saat acara berstatus diajukan.
+             'issueBlocker' => $event->status === EventStatus::Diajukan ? $issuer->earlyIssueBlocker($event) : null,
+             'invoiceWait' => $issuer->invoiceWaitState($event),
+@@ -111,6 +116,46 @@ class EventController extends Controller
+         return redirect()->route('admin.acara.detail', $event)->with('success', 'Acara ditandai selesai. Pencairan hak pesanan penyedia telah dibuat.');
+     }
+ 
++    /**
++     * Demo: kedaluwarsakan tagihan belum dibayar sekarang (efek sama dengan invoices:expire).
++     */
++    public function simulateExpire(Request $request, Event $event, DemoTimeSimulator $demo): RedirectResponse
++    {
++        abort_unless(config('demo.waktu_tools'), 404);
++
++        $invoice = $demo->expirableInvoice($event);
++
++        if (! $invoice) {
++            return redirect()->route('admin.acara.detail', $event)->with('error', 'Acara ini tidak memiliki tagihan berstatus belum dibayar.');
++        }
++
++        try {
++            $demo->expireInvoiceNow($invoice, $request->user());
++        } catch (RuntimeException $e) {
++            return redirect()->route('admin.acara.detail', $event)->with('error', $e->getMessage());
++        }
++
++        return redirect()->route('admin.acara.detail', $event)
++            ->with('success', "Simulasi: tagihan {$invoice->invoice_number} kedaluwarsa. Acara dibatalkan dan slot dilepas.");
++    }
++
++    /**
++     * Demo: majukan SLA lalu kirim pengingat "terlambat" ke Admin untuk acara ini.
++     */
++    public function simulateSla(Event $event, DemoTimeSimulator $demo): RedirectResponse
++    {
++        abort_unless(config('demo.waktu_tools'), 404);
++
++        try {
++            $sent = $demo->simulateSlaOverdue($event);
++        } catch (RuntimeException $e) {
++            return redirect()->route('admin.acara.detail', $event)->with('error', $e->getMessage());
++        }
++
++        return redirect()->route('admin.acara.detail', $event)
++            ->with('success', "Simulasi: pengingat SLA terlambat dikirim ({$sent['orders']} pesanan, {$sent['payments']} bukti transfer). Cek ikon notifikasi Admin.");
++    }
++
+     /**
+      * Tandai acara selesai sekarang tanpa menunggu tanggal acara terlewati.
+      */
+diff --git a/app/Services/DemoTimeSimulator.php b/app/Services/DemoTimeSimulator.php
+new file mode 100644
+index 0000000..b33a9fb
+--- /dev/null
++++ b/app/Services/DemoTimeSimulator.php
+@@ -0,0 +1,166 @@
++<?php
++
++namespace App\Services;
++
++use App\Enums\EventStatus;
++use App\Enums\InvoiceStatus;
++use App\Enums\OrderItemStatus;
++use App\Enums\PaymentStatus;
++use App\Enums\Role;
++use App\Models\AuditLog;
++use App\Models\Event;
++use App\Models\Invoice;
++use App\Models\OrderItem;
++use App\Models\Payment;
++use App\Models\Setting;
++use App\Models\User;
++use App\Notifications\InvoiceExpiredNotification;
++use App\Notifications\OrderSlaReminderNotification;
++use App\Notifications\PaymentValidationSlaReminderNotification;
++use Illuminate\Support\Facades\DB;
++use RuntimeException;
++
++/**
++ * Simulasi percepatan waktu untuk demo (hanya dipakai bila config demo.waktu_tools aktif).
++ *
++ * - Kedaluwarsakan tagihan: efek sama dengan command invoices:expire (tagihan kedaluwarsa,
++ *   acara dibatalkan, pesanan dibatalkan dan slot dilepas, klien dinotifikasi), tetapi
++ *   untuk satu tagihan dan sekarang juga.
++ * - Pengingat SLA: memajukan batas SLA pesanan/bukti transfer milik SATU acara ke masa
++ *   lalu lalu mengirim notifikasi pengingat (terlambat) ke semua Admin.
++ */
++class DemoTimeSimulator
++{
++    /** Tagihan belum dibayar terbaru milik acara; null bila tidak ada. */
++    public function expirableInvoice(Event $event): ?Invoice
++    {
++        return Invoice::query()
++            ->where('event_id', $event->id)
++            ->where('status', InvoiceStatus::BelumDibayar)
++            ->latest('id')
++            ->first();
++    }
++
++    /**
++     * @throws RuntimeException kode 422 bila tagihan bukan berstatus belum dibayar.
++     */
++    public function expireInvoiceNow(Invoice $invoice, User $admin): Invoice
++    {
++        return DB::transaction(function () use ($invoice, $admin): Invoice {
++            /** @var Invoice $locked */
++            $locked = Invoice::query()->whereKey($invoice->id)->lockForUpdate()->firstOrFail();
++
++            if ($locked->status !== InvoiceStatus::BelumDibayar) {
++                throw new RuntimeException('Hanya tagihan berstatus belum dibayar yang dapat dikedaluwarsakan.', 422);
++            }
++
++            $now = now();
++
++            $locked->forceFill([
++                'status' => InvoiceStatus::Kedaluwarsa,
++                'due_at' => $locked->due_at && $locked->due_at->lt($now) ? $locked->due_at : $now,
++            ])->save();
++
++            /** @var Event|null $event */
++            $event = Event::query()->whereKey($locked->event_id)->lockForUpdate()->first();
++
++            if ($event) {
++                $event->update(['status' => EventStatus::Dibatalkan]);
++
++                $event->orderItems()
++                    ->whereIn('status', [
++                        OrderItemStatus::Disetujui,
++                        OrderItemStatus::MenungguReview,
++                        OrderItemStatus::Draft,
++                    ])
++                    ->update([
++                        'status' => OrderItemStatus::Dibatalkan,
++                        'hold_key' => null,
++                    ]);
++
++                $event->client?->notify(new InvoiceExpiredNotification($locked));
++            }
++
++            AuditLog::create([
++                'actor_id' => $admin->id,
++                'action' => 'invoice_expired_early',
++                'subject_type' => $locked->getMorphClass(),
++                'subject_id' => $locked->id,
++                'from_status' => InvoiceStatus::BelumDibayar->value,
++                'to_status' => InvoiceStatus::Kedaluwarsa->value,
++                'reason' => "Simulasi demo: tagihan {$locked->invoice_number} dikedaluwarsakan Admin sebelum batas bayar.",
++                'ip' => request()?->ip(),
++            ]);
++
++            return $locked;
++        });
++    }
++
++    /**
++     * @return array{orders: int, payments: int} jumlah yang menunggu keputusan Admin pada acara ini.
++     */
++    public function pendingSlaCounts(Event $event): array
++    {
++        return [
++            'orders' => $this->pendingOrders($event)->count(),
++            'payments' => $this->pendingPayments($event)->count(),
++        ];
++    }
++
++    /**
++     * Majukan SLA ke masa lalu dan kirim pengingat "terlambat" ke semua Admin.
++     *
++     * @return array{orders: int, payments: int}
++     *
++     * @throws RuntimeException kode 422 bila tidak ada yang menunggu keputusan Admin.
++     */
++    public function simulateSlaOverdue(Event $event): array
++    {
++        $slaHours = (int) Setting::get('admin_review_sla_hours', 24);
++
++        [$orders, $payments] = DB::transaction(function () use ($event, $slaHours): array {
++            $orders = $this->pendingOrders($event)->with(['event', 'subject'])->get();
++            foreach ($orders as $order) {
++                $order->forceFill(['review_due_at' => now()->subMinute()])->save();
++            }
++
++            $payments = $this->pendingPayments($event)->with(['invoice', 'companyBankAccount'])->get();
++            foreach ($payments as $payment) {
++                $payment->forceFill(['created_at' => now()->subHours($slaHours + 1)])->save();
++            }
++
++            return [$orders, $payments];
++        });
++
++        if ($orders->isEmpty() && $payments->isEmpty()) {
++            throw new RuntimeException('Tidak ada pesanan menunggu review atau bukti transfer menunggu validasi pada acara ini.', 422);
++        }
++
++        $admins = User::query()->where('role', Role::Admin->value)->get();
++
++        foreach ($admins as $admin) {
++            foreach ($orders as $order) {
++                $admin->notify(new OrderSlaReminderNotification($order, true));
++            }
++            foreach ($payments as $payment) {
++                $admin->notify(new PaymentValidationSlaReminderNotification($payment, true));
++            }
++        }
++
++        return ['orders' => $orders->count(), 'payments' => $payments->count()];
++    }
++
++    private function pendingOrders(Event $event)
++    {
++        return OrderItem::query()
++            ->where('event_id', $event->id)
++            ->where('status', OrderItemStatus::MenungguReview);
++    }
++
++    private function pendingPayments(Event $event)
++    {
++        return Payment::query()
++            ->where('status', PaymentStatus::MenungguValidasi)
++            ->whereHas('invoice', fn ($q) => $q->where('event_id', $event->id));
++    }
++}
+diff --git a/config/demo.php b/config/demo.php
+new file mode 100644
+index 0000000..210b8c1
+--- /dev/null
++++ b/config/demo.php
+@@ -0,0 +1,19 @@
++<?php
++
++return [
++
++    /*
++    |--------------------------------------------------------------------------
++    | Alat simulasi waktu (khusus demo)
++    |--------------------------------------------------------------------------
++    |
++    | Bila true, halaman detail acara Admin menampilkan kartu "Simulasi waktu"
++    | (kedaluwarsakan tagihan dan kirim pengingat SLA tanpa menunggu).
++    | Bawaan: aktif hanya saat APP_ENV=local. Untuk server demo non-local,
++    | tambahkan DEMO_WAKTU_TOOLS=true di .env, lalu matikan setelah demo.
++    |
++    */
++
++    'waktu_tools' => (bool) env('DEMO_WAKTU_TOOLS', env('APP_ENV', 'production') === 'local'),
++
++];
+diff --git a/resources/views/admin/acara-detail.blade.php b/resources/views/admin/acara-detail.blade.php
+index 1f264dc..21c6902 100644
+--- a/resources/views/admin/acara-detail.blade.php
++++ b/resources/views/admin/acara-detail.blade.php
+@@ -75,6 +75,39 @@ $rupiah = fn ($n) => 'Rp '.number_format((int) $n, 0, ',', '.');
+         </div>
+     </section>
+     @endif
++    @if($demoTools ?? false)
++    <section class="card mt-20" id="simulasi-waktu"><div class="card-h"><h2>Simulasi waktu (khusus demo)</h2><p class="meta">Mempercepat batas waktu tanpa menunggu. Kartu ini hanya tampil saat mode demo aktif dan semua tindakannya tercatat di log aktivitas.</p></div>
++        <div class="card-b">
++            <div class="grid cols2">
++                <div>
++                    <p><b>Tagihan kedaluwarsa</b></p>
++                    @if($demoInvoice ?? null)
++                    <p class="hint">Tagihan {{ $demoInvoice->invoice_number }} belum dibayar{{ $demoInvoice->due_at ? ', batas bayar '.$demoInvoice->due_at->translatedFormat('d M Y, H:i').' WIB' : '' }}. Bila dikedaluwarsakan, acara dibatalkan dan slot dilepas.</p>
++                    <form method="POST" action="{{ route('admin.acara.simulasi.kedaluwarsa', $event) }}" onsubmit="return confirm('Kedaluwarsakan tagihan {{ $demoInvoice->invoice_number }} sekarang? Acara akan dibatalkan.');">
++                        @csrf
++                        <button class="btn btn-o" type="submit">Kedaluwarsakan tagihan sekarang</button>
++                    </form>
++                    @else
++                    <p class="hint" style="margin:0">Tidak ada tagihan berstatus belum dibayar pada acara ini.</p>
++                    @endif
++                </div>
++                <div>
++                    <p><b>Pengingat SLA Admin</b></p>
++                    @if(($demoSla['orders'] ?? 0) + ($demoSla['payments'] ?? 0) > 0)
++                    <p class="hint">{{ $demoSla['orders'] }} pesanan menunggu review dan {{ $demoSla['payments'] }} bukti transfer menunggu validasi. Batas SLA dimajukan ke masa lalu, lalu pengingat terlambat dikirim ke Admin.</p>
++                    <form method="POST" action="{{ route('admin.acara.simulasi.sla', $event) }}">
++                        @csrf
++                        <button class="btn btn-o" type="submit">Kirim pengingat SLA sekarang</button>
++                    </form>
++                    @else
++                    <p class="hint" style="margin:0">Tidak ada pesanan menunggu review atau bukti transfer menunggu validasi pada acara ini.</p>
++                    @endif
++                </div>
++            </div>
++        </div>
++    </section>
++    @endif
++
+     <section class="card mt-20"><div class="card-h"><h2>Pesanan</h2></div>
+         <div class="table-wrap" role="region" tabindex="0" aria-label="Pesanan acara">
+             <table class="t-wide"><caption class="sr-only">Tabel: Pesanan acara</caption>
+diff --git a/routes/web.php b/routes/web.php
+index 3b29cbf..d26e7ca 100644
+--- a/routes/web.php
++++ b/routes/web.php
+@@ -349,6 +349,8 @@ Route::prefix('admin')->name('admin.')->middleware(['auth', 'role:admin'])->grou
+     Route::get('/acara/{event}', [AdminEventController::class, 'show'])->name('acara.detail');
+     Route::post('/acara/{event}/selesai', [AdminEventController::class, 'complete'])->name('acara.selesai');
+     Route::post('/acara/{event}/selesai-lebih-awal', [AdminEventController::class, 'completeEarly'])->name('acara.selesai-lebih-awal');
++    Route::post('/acara/{event}/simulasi/kedaluwarsa', [AdminEventController::class, 'simulateExpire'])->name('acara.simulasi.kedaluwarsa');
++    Route::post('/acara/{event}/simulasi/sla', [AdminEventController::class, 'simulateSla'])->name('acara.simulasi.sla');
+     Route::post('/acara/{event}/terbitkan-tagihan', [AdminEventController::class, 'issueInvoice'])->name('acara.terbitkan-tagihan');
+     Route::get('/pembatalan', [AdminCancellationController::class, 'index'])->name('pembatalan');
+     Route::get('/pembatalan/{cancellation}', [AdminCancellationController::class, 'show'])->name('pembatalan.show');
+diff --git a/tests/Feature/Admin/DemoTimeSimulationTest.php b/tests/Feature/Admin/DemoTimeSimulationTest.php
+new file mode 100644
+index 0000000..2aabdda
+--- /dev/null
++++ b/tests/Feature/Admin/DemoTimeSimulationTest.php
+@@ -0,0 +1,199 @@
++<?php
++
++namespace Tests\Feature\Admin;
++
++use App\Enums\EventStatus;
++use App\Enums\InvoiceStatus;
++use App\Enums\OrderItemStatus;
++use App\Enums\PaymentStatus;
++use App\Models\Event;
++use App\Models\Invoice;
++use App\Models\OrderItem;
++use App\Models\Payment;
++use App\Models\Setting;
++use App\Models\User;
++use App\Notifications\InvoiceExpiredNotification;
++use App\Notifications\OrderSlaReminderNotification;
++use App\Notifications\PaymentValidationSlaReminderNotification;
++use Illuminate\Foundation\Testing\RefreshDatabase;
++use Illuminate\Support\Facades\Notification;
++use Tests\TestCase;
++
++/**
++ * Simulasi waktu khusus demo: kedaluwarsakan tagihan dan kirim pengingat SLA sekarang.
++ * Semua tindakan hanya tersedia saat config demo.waktu_tools aktif.
++ */
++class DemoTimeSimulationTest extends TestCase
++{
++    use RefreshDatabase;
++
++    private User $admin;
++
++    protected function setUp(): void
++    {
++        parent::setUp();
++
++        Notification::fake();
++        config(['demo.waktu_tools' => true]);
++        Setting::set('admin_review_sla_hours', 24);
++        Setting::set('payment_deadline_hours', 48);
++
++        $this->admin = User::factory()->admin()->create();
++    }
++
++    private function unpaidEvent(): array
++    {
++        $klien = User::factory()->klien()->create();
++        $event = Event::factory()->create(['client_id' => $klien->id, 'status' => EventStatus::MenungguPembayaran]);
++        $item = OrderItem::factory()->create([
++            'event_id' => $event->id,
++            'status' => OrderItemStatus::Disetujui,
++            'hold_key' => 'venue:1:2026-12-01',
++            'provider_price' => 5_000_000,
++        ]);
++        $invoice = Invoice::factory()->create([
++            'event_id' => $event->id,
++            'status' => InvoiceStatus::BelumDibayar,
++            'due_at' => now()->addHours(40),
++        ]);
++
++        return compact('klien', 'event', 'item', 'invoice');
++    }
++
++    public function test_tagihan_dikedaluwarsakan_sekarang_dengan_efek_sama_seperti_command(): void
++    {
++        ['klien' => $klien, 'event' => $event, 'item' => $item, 'invoice' => $invoice] = $this->unpaidEvent();
++
++        $this->actingAs($this->admin)
++            ->post(route('admin.acara.simulasi.kedaluwarsa', $event))
++            ->assertRedirect(route('admin.acara.detail', $event))
++            ->assertSessionHas('success');
++
++        $this->assertSame(InvoiceStatus::Kedaluwarsa, $invoice->fresh()->status);
++        $this->assertTrue($invoice->fresh()->due_at->lte(now()));
++        $this->assertSame(EventStatus::Dibatalkan, $event->fresh()->status);
++        $this->assertSame(OrderItemStatus::Dibatalkan, $item->fresh()->status);
++        $this->assertNull($item->fresh()->hold_key);
++        $this->assertDatabaseHas('audit_logs', [
++            'action' => 'invoice_expired_early',
++            'subject_id' => $invoice->id,
++            'actor_id' => $this->admin->id,
++        ]);
++        Notification::assertSentTo($klien, InvoiceExpiredNotification::class);
++    }
++
++    public function test_tagihan_yang_sudah_lunas_tidak_bisa_dikedaluwarsakan(): void
++    {
++        ['event' => $event, 'invoice' => $invoice] = $this->unpaidEvent();
++        $invoice->update(['status' => InvoiceStatus::Lunas]);
++
++        $this->actingAs($this->admin)
++            ->post(route('admin.acara.simulasi.kedaluwarsa', $event))
++            ->assertSessionHas('error');
++
++        $this->assertSame(InvoiceStatus::Lunas, $invoice->fresh()->status);
++        $this->assertSame(EventStatus::MenungguPembayaran, $event->fresh()->status);
++    }
++
++    public function test_pengingat_sla_pesanan_hanya_untuk_acara_ini_dan_ditandai_terlambat(): void
++    {
++        $other = $this->admin;
++        $klien = User::factory()->klien()->create();
++        $event = Event::factory()->create(['client_id' => $klien->id, 'status' => EventStatus::Diajukan]);
++        $pending = OrderItem::factory()->create([
++            'event_id' => $event->id,
++            'status' => OrderItemStatus::MenungguReview,
++            'review_due_at' => now()->addHours(20),
++        ]);
++
++        $otherEvent = Event::factory()->create(['client_id' => $klien->id, 'status' => EventStatus::Diajukan]);
++        $otherPending = OrderItem::factory()->create([
++            'event_id' => $otherEvent->id,
++            'status' => OrderItemStatus::MenungguReview,
++            'review_due_at' => now()->addHours(20),
++        ]);
++
++        $this->actingAs($this->admin)
++            ->post(route('admin.acara.simulasi.sla', $event))
++            ->assertSessionHas('success');
++
++        $this->assertTrue($pending->fresh()->review_due_at->lt(now()));
++        $this->assertTrue($otherPending->fresh()->review_due_at->gt(now()), 'Acara lain tidak boleh tersentuh.');
++
++        Notification::assertSentToTimes($other, OrderSlaReminderNotification::class, 1);
++        Notification::assertSentTo($other, OrderSlaReminderNotification::class, fn ($n): bool => $n->orderItem->id === $pending->id && $n->isOverdue === true);
++    }
++
++    public function test_pengingat_sla_validasi_pembayaran_ditandai_terlambat(): void
++    {
++        ['event' => $event, 'invoice' => $invoice] = $this->unpaidEvent();
++        $invoice->update(['status' => InvoiceStatus::MenungguValidasi]);
++        $payment = Payment::factory()->create([
++            'invoice_id' => $invoice->id,
++            'status' => PaymentStatus::MenungguValidasi,
++            'created_at' => now()->subHour(),
++        ]);
++
++        $this->actingAs($this->admin)
++            ->post(route('admin.acara.simulasi.sla', $event))
++            ->assertSessionHas('success');
++
++        $this->assertTrue($payment->fresh()->created_at->lte(now()->subHours(24)));
++        Notification::assertSentTo($this->admin, PaymentValidationSlaReminderNotification::class, fn ($n): bool => $n->payment->id === $payment->id && $n->isOverdue === true);
++    }
++
++    public function test_pengingat_sla_ditolak_bila_tidak_ada_yang_menunggu(): void
++    {
++        ['event' => $event] = $this->unpaidEvent();
++
++        $this->actingAs($this->admin)
++            ->post(route('admin.acara.simulasi.sla', $event))
++            ->assertSessionHas('error');
++
++        Notification::assertNothingSent();
++    }
++
++    public function test_mode_demo_nonaktif_menutup_kartu_dan_kedua_aksi(): void
++    {
++        config(['demo.waktu_tools' => false]);
++        ['event' => $event, 'invoice' => $invoice] = $this->unpaidEvent();
++
++        $this->actingAs($this->admin)->get(route('admin.acara.detail', $event))
++            ->assertOk()
++            ->assertDontSee('Simulasi waktu');
++
++        $this->actingAs($this->admin)->post(route('admin.acara.simulasi.kedaluwarsa', $event))->assertNotFound();
++        $this->actingAs($this->admin)->post(route('admin.acara.simulasi.sla', $event))->assertNotFound();
++
++        $this->assertSame(InvoiceStatus::BelumDibayar, $invoice->fresh()->status);
++    }
++
++    public function test_bukan_admin_403(): void
++    {
++        ['klien' => $klien, 'event' => $event, 'invoice' => $invoice] = $this->unpaidEvent();
++
++        $this->actingAs($klien)->post(route('admin.acara.simulasi.kedaluwarsa', $event))->assertForbidden();
++        $this->actingAs($klien)->post(route('admin.acara.simulasi.sla', $event))->assertForbidden();
++
++        $this->assertSame(InvoiceStatus::BelumDibayar, $invoice->fresh()->status);
++    }
++
++    public function test_kartu_tampil_dengan_tombol_sesuai_kondisi_acara(): void
++    {
++        ['event' => $event, 'invoice' => $invoice] = $this->unpaidEvent();
++
++        $this->actingAs($this->admin)->get(route('admin.acara.detail', $event))
++            ->assertOk()
++            ->assertSee('Simulasi waktu (khusus demo)')
++            ->assertSee('Kedaluwarsakan tagihan sekarang')
++            ->assertDontSee('Kirim pengingat SLA sekarang');
++
++        $invoice->update(['status' => InvoiceStatus::MenungguValidasi]);
++        Payment::factory()->create(['invoice_id' => $invoice->id, 'status' => PaymentStatus::MenungguValidasi]);
++
++        $this->actingAs($this->admin)->get(route('admin.acara.detail', $event))
++            ->assertOk()
++            ->assertDontSee('Kedaluwarsakan tagihan sekarang')
++            ->assertSee('Kirim pengingat SLA sekarang');
++    }
++}

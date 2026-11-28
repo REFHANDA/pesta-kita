@@ -348,6 +348,10 @@ Route::prefix('admin')->name('admin.')->middleware(['auth', 'role:admin'])->grou
     Route::get('/acara', [AdminEventController::class, 'index'])->name('acara');
     Route::get('/acara/{event}', [AdminEventController::class, 'show'])->name('acara.detail');
     Route::post('/acara/{event}/selesai', [AdminEventController::class, 'complete'])->name('acara.selesai');
+    Route::post('/acara/{event}/selesai-lebih-awal', [AdminEventController::class, 'completeEarly'])->name('acara.selesai-lebih-awal');
+    Route::post('/acara/{event}/simulasi/kedaluwarsa', [AdminEventController::class, 'simulateExpire'])->name('acara.simulasi.kedaluwarsa');
+    Route::post('/acara/{event}/simulasi/sla', [AdminEventController::class, 'simulateSla'])->name('acara.simulasi.sla');
+    Route::post('/acara/{event}/terbitkan-tagihan', [AdminEventController::class, 'issueInvoice'])->name('acara.terbitkan-tagihan');
     Route::get('/pembatalan', [AdminCancellationController::class, 'index'])->name('pembatalan');
     Route::get('/pembatalan/{cancellation}', [AdminCancellationController::class, 'show'])->name('pembatalan.show');
     Route::post('/pembatalan/{cancellation}/tinjau', [AdminCancellationController::class, 'review'])->name('pembatalan.review');

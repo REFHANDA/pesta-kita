@@ -36,11 +36,36 @@ $rupiah = fn ($n) => 'Rp '.number_format((int) $n, 0, ',', '.');
     @if(session('error'))
     <div class="alert alert-danger" style="background:#fee2e2;border:1px solid #ef4444;color:#991b1b;padding:12px;border-radius:6px;margin:16px 0;">{{ session('error') }}</div>
     @endif
+    @if($event->status === \App\Enums\EventStatus::Diajukan)
+    <section class="card mt-20" id="terbitkan-tagihan"><div class="card-h"><h2>Terbitkan tagihan</h2><p class="meta">Tagihan biasanya terbit otomatis setelah masa keberatan penyedia selesai. Admin dapat menerbitkannya sekarang; masa keberatan akan ditutup.</p></div>
+        <div class="card-b">
+            @if(($invoiceWait['state'] ?? null) === 'masa_keberatan' && ($invoiceWait['until'] ?? null))
+            <p class="hint">Masa keberatan penyedia berlangsung sampai {{ $invoiceWait['until']->translatedFormat('d M Y, H:i') }} WIB.</p>
+            @endif
+            @if($issueBlocker ?? null)
+            <p class="hint" style="margin:0">{{ $issueBlocker }}</p>
+            @else
+            <form method="POST" action="{{ route('admin.acara.terbitkan-tagihan', $event) }}" onsubmit="return confirm('Terbitkan tagihan Acara #{{ $event->id }} sekarang? Masa keberatan penyedia akan ditutup.');">
+                @csrf
+                <div class="field"><label for="alasan-terbit">Alasan menerbitkan lebih awal <span class="req">*</span></label><textarea class="input" id="alasan-terbit" name="reason" rows="2" required minlength="5" maxlength="500" placeholder="Contoh: seluruh penyedia sudah mengonfirmasi tidak ada keberatan">{{ old('reason') }}</textarea>@error('reason')<p class="field-error" role="alert">{{ $message }}</p>@enderror</div>
+                <button class="btn" type="submit">Terbitkan tagihan sekarang</button>
+            </form>
+            @endif
+        </div>
+    </section>
+    @endif
     @if($event->status === \App\Enums\EventStatus::Terkonfirmasi)
     <section class="card mt-20" id="tandai-selesai"><div class="card-h"><h2>Tandai selesai</h2><p class="meta">Membuat pencairan hak pesanan (harga penyedia × jumlah) untuk tiap penyedia. Komisi dan biaya kebersihan tidak dicairkan.</p></div>
         <div class="card-b">
             @if($completionBlocker ?? null)
             <p class="hint">{{ $completionBlocker }}</p>
+            @if(! ($completionEarlyBlocker ?? null))
+            <form class="mt-12" method="POST" action="{{ route('admin.acara.selesai-lebih-awal', $event) }}" onsubmit="return confirm('Tandai Acara #{{ $event->id }} selesai sekarang, sebelum tanggal acara terlewati, dan buat pencairan hak pesanan?');">
+                @csrf
+                <div class="field"><label for="alasan-selesai">Alasan menandai selesai lebih awal <span class="req">*</span></label><textarea class="input" id="alasan-selesai" name="reason" rows="2" required minlength="5" maxlength="500" placeholder="Contoh: acara sudah berlangsung sesuai rencana">{{ old('reason') }}</textarea>@error('reason')<p class="field-error" role="alert">{{ $message }}</p>@enderror</div>
+                <button class="btn" type="submit">Tandai selesai sekarang</button>
+            </form>
+            @endif
             @else
             <form method="POST" action="{{ route('admin.acara.selesai', $event) }}" onsubmit="return confirm('Tandai Acara #{{ $event->id }} selesai dan buat pencairan hak pesanan?');">
                 @csrf
@@ -50,6 +75,39 @@ $rupiah = fn ($n) => 'Rp '.number_format((int) $n, 0, ',', '.');
         </div>
     </section>
     @endif
+    @if($demoTools ?? false)
+    <section class="card mt-20" id="simulasi-waktu"><div class="card-h"><h2>Simulasi waktu (khusus demo)</h2><p class="meta">Mempercepat batas waktu tanpa menunggu. Kartu ini hanya tampil saat mode demo aktif dan semua tindakannya tercatat di log aktivitas.</p></div>
+        <div class="card-b">
+            <div class="grid cols2">
+                <div>
+                    <p><b>Tagihan kedaluwarsa</b></p>
+                    @if($demoInvoice ?? null)
+                    <p class="hint">Tagihan {{ $demoInvoice->invoice_number }} belum dibayar{{ $demoInvoice->due_at ? ', batas bayar '.$demoInvoice->due_at->translatedFormat('d M Y, H:i').' WIB' : '' }}. Bila dikedaluwarsakan, acara dibatalkan dan slot dilepas.</p>
+                    <form method="POST" action="{{ route('admin.acara.simulasi.kedaluwarsa', $event) }}" onsubmit="return confirm('Kedaluwarsakan tagihan {{ $demoInvoice->invoice_number }} sekarang? Acara akan dibatalkan.');">
+                        @csrf
+                        <button class="btn btn-o" type="submit">Kedaluwarsakan tagihan sekarang</button>
+                    </form>
+                    @else
+                    <p class="hint" style="margin:0">Tidak ada tagihan berstatus belum dibayar pada acara ini.</p>
+                    @endif
+                </div>
+                <div>
+                    <p><b>Pengingat SLA Admin</b></p>
+                    @if(($demoSla['orders'] ?? 0) + ($demoSla['payments'] ?? 0) > 0)
+                    <p class="hint">{{ $demoSla['orders'] }} pesanan menunggu review dan {{ $demoSla['payments'] }} bukti transfer menunggu validasi. Batas SLA dimajukan ke masa lalu, lalu pengingat terlambat dikirim ke Admin.</p>
+                    <form method="POST" action="{{ route('admin.acara.simulasi.sla', $event) }}">
+                        @csrf
+                        <button class="btn btn-o" type="submit">Kirim pengingat SLA sekarang</button>
+                    </form>
+                    @else
+                    <p class="hint" style="margin:0">Tidak ada pesanan menunggu review atau bukti transfer menunggu validasi pada acara ini.</p>
+                    @endif
+                </div>
+            </div>
+        </div>
+    </section>
+    @endif
+
     <section class="card mt-20"><div class="card-h"><h2>Pesanan</h2></div>
         <div class="table-wrap" role="region" tabindex="0" aria-label="Pesanan acara">
             <table class="t-wide"><caption class="sr-only">Tabel: Pesanan acara</caption>

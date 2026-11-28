@@ -103,6 +103,44 @@ $stepClass = $pos === $currentStep ? 'now' : ($pos < $currentStep ? 'done' : '')
 </div>
 @endif
 
+@if (! empty($invoiceWait))
+@php
+    $w = $invoiceWait;
+    $until = $w['until'];
+    $untilText = $until?->translatedFormat('d M Y, H:i').' WIB';
+    $remaining = ($until && $until->isFuture())
+        ? $until->diffForHumans(null, \Carbon\CarbonInterface::DIFF_ABSOLUTE, false, 2)
+        : null;
+    $waitTitle = match ($w['state']) {
+        'menunggu_review' => 'Pesanan Anda sedang ditinjau Admin',
+        'tidak_ada_disetujui' => 'Belum ada pesanan yang disetujui',
+        'masa_keberatan' => 'Pesanan disetujui, menunggu masa keberatan penyedia',
+        'ditinjau_ulang' => 'Admin sedang meninjau ulang sebagian pesanan',
+        default => 'Tagihan sedang disiapkan',
+    };
+    $waitText = match ($w['state']) {
+        'menunggu_review' => $w['review_count'].' pesanan masih menunggu keputusan Admin. Tagihan dibuat setelah semua pesanan diputuskan dan masa keberatan penyedia selesai.',
+        'tidak_ada_disetujui' => 'Semua pesanan ditolak atau dialihkan, jadi belum ada yang dapat ditagih. Gunakan tombol Tanya Admin bila Anda perlu bantuan.',
+        'masa_keberatan' => 'Setelah disetujui, penyedia memiliki masa keberatan '.$w['window_hours'].' jam sebelum tagihan dibuat. Tidak ada yang perlu Anda lakukan sekarang; tagihan terbit otomatis dan Anda akan mendapat notifikasi.',
+        'ditinjau_ulang' => 'Masa keberatan sudah selesai, tetapi Admin masih meninjau sebagian pesanan. Tagihan dibuat setelah peninjauan selesai dan Anda akan mendapat notifikasi.',
+        default => 'Masa keberatan sudah selesai. Tagihan diterbitkan otomatis dalam beberapa menit dan Anda akan mendapat notifikasi.',
+    };
+@endphp
+<section class="card is-next mb-16" aria-labelledby="info-tagihan">
+    <div class="card-b">
+        <h2 id="info-tagihan">{{ $waitTitle }}</h2>
+        <p class="mt-8">{{ $waitText }}</p>
+        @if ($w['state'] === 'masa_keberatan' && $until)
+        <p class="deadline mt-12"><span class="chip">Sisa {{ $remaining }}</span> Tagihan terbit paling cepat setelah <time datetime="{{ $until->toIso8601String() }}">{{ $untilText }}</time></p>
+        @endif
+        @if ($w['rejected_count'] > 0)
+        <p class="hint mt-8">{{ $w['rejected_count'] }} pesanan yang ditolak atau dialihkan tidak ikut ditagih.</p>
+        @endif
+        <p class="hint mt-8">Setelah tagihan terbit, bayar 100% dalam {{ $w['payment_hours'] }} jam melalui transfer ke rekening resmi Pesta Kita.</p>
+    </div>
+</section>
+@endif
+
 <div class="grid two">
     <div class="stack">
         <section class="card">
@@ -145,7 +183,12 @@ $stepClass = $pos === $currentStep ? 'now' : ($pos < $currentStep ? 'done' : '')
                         <td class="num">{{ $item->quantity ?? 1 }}</td>
                         <td class="num">{{ $rupiah($item->provider_price ?? $item->catalog_price_snapshot) }}</td>
                         <td class="num">{{ $rupiah($item->lineTotal()) }}</td>
-                        <td><span class="badge b-info">{{ $item->status?->value ?? '-' }}</span></td>
+                        <td>
+                            <span class="badge {{ $item->status?->badgeClass() ?? 'b-mute' }}">{{ $item->status?->label() ?? '-' }}</span>
+                            @if ($event->status === \App\Enums\EventStatus::Diajukan && $item->status === \App\Enums\OrderItemStatus::Disetujui && $item->objection_deadline)
+                            <small class="help">@if ($item->objection_deadline->isFuture())Dalam masa keberatan @else Masa keberatan selesai @endif</small>
+                            @endif
+                        </td>
                         @if($event->status === \App\Enums\EventStatus::Draft)
                         <td class="text-right">
                             <form method="POST" action="{{ route('klien.acara.pesanan.destroy', [$event, $item]) }}" onsubmit="return confirm('Hapus item ini dari acara?');">
@@ -638,9 +681,9 @@ $stepClass = $pos === $currentStep ? 'now' : ($pos < $currentStep ? 'done' : '')
             <div class="card-h"><h2>Alur Pemesanan</h2></div>
             <div class="card-b">
                 <ul class="policy">
-                    <li><span>Pesanan disetujui langsung oleh Admin Pesta Kita tanpa proses tawar-menawar harga.</span></li>
-                    <li><span>Setelah semua pesanan disetujui, tagihan resmi akan diterbitkan dengan batas bayar 48 jam.</span></li>
-                    <li><span>Pembayaran dilakukan melalui transfer 100% ke rekening resmi perusahaan Pesta Kita.</span></li>
+                    <li><span>Pesanan ditinjau dan disetujui oleh Admin Pesta Kita tanpa proses tawar-menawar harga.</span></li>
+                    <li><span>Setelah disetujui, penyedia memiliki masa keberatan {{ $objectionWindowHours ?? 24 }} jam. Tagihan resmi baru terbit otomatis setelah semua pesanan diputuskan dan masa keberatan selesai.</span></li>
+                    <li><span>Tagihan berlaku {{ $paymentDeadlineHours ?? 48 }} jam. Pembayaran dilakukan melalui transfer 100% ke rekening resmi perusahaan Pesta Kita.</span></li>
                 </ul>
             </div>
         </section>
