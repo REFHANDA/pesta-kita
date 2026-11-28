@@ -152,7 +152,8 @@ class TahapDAuditTest extends TestCase
 
         $offenders = [];
         foreach ($finder as $file) {
-            $relative = str_replace(base_path().'/', '', $file->getRealPath());
+            $base = str_replace('\\', '/', base_path()).'/';
+            $relative = str_replace($base, '', str_replace('\\', '/', $file->getRealPath()));
             if (in_array($relative, $allowed, true)) {
                 continue;
             }
